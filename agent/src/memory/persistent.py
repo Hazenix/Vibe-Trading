@@ -244,78 +244,108 @@ class PersistentMemory:
 
         entries: List[MemoryEntry] = []
         for path in md_files:
-            if path.name == "MEMORY.md":
-                continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except OSError:
-                continue
-            meta, body = parse_frontmatter(text)
-            mtime = path.stat().st_mtime
-            raw_kw = meta.get("keywords", [])
-            keywords = tuple(
-                str(k)[:30] for k in (raw_kw if isinstance(raw_kw, list) else [])
-            )[:5]
-            raw_related = meta.get("related_memories", [])
-            related = tuple(
-                str(r)
-                for r in (raw_related if isinstance(raw_related, list) else [])
-                if isinstance(r, str)
-                and len(r) == 6
-                and all(c in "0123456789abcdef" for c in r.lower())
-            )
-
-            category = _coerce_str(meta.get("category"), default="")
-            compression_level = _coerce_str(meta.get("compression_level"), default="raw")
-
-            qs = meta.get("quality_score", 0.5)
-            try:
-                qs = max(0.0, min(1.0, float(qs)))
-            except (TypeError, ValueError):
-                qs = 0.5
-
-            ac = meta.get("access_count", 0)
-            try:
-                ac = max(0, int(ac))
-            except (TypeError, ValueError):
-                ac = 0
-            # Generate id if missing
-            entry_id = str(meta.get("id", ""))
-            if not entry_id or len(entry_id) != 6:
-                entry_id = hashlib.sha256(
-                    f"{meta.get('name', path.stem)}{mtime}".encode()
-                ).hexdigest()[:6]
-
-            # Timestamps and importance
-            created = _parse_timestamp(meta.get("created_at"), mtime)
-            updated = _parse_timestamp(meta.get("updated_at"), mtime)
-            last_acc = _parse_timestamp(meta.get("last_accessed"), mtime)
-            now = _time.time()
-            days_since = max(0.0, (now - last_acc) / 86400.0)
-            importance = compute_importance(qs, ac, days_since)
-
-            entries.append(
-                MemoryEntry(
-                    path=path,
-                    title=_coerce_str(meta.get("name"), default=path.stem),
-                    description=_coerce_str(meta.get("description")),
-                    memory_type=_coerce_str(meta.get("type"), default="project"),
-                    body=body[:MAX_ENTRY_CHARS],
-                    modified_at=mtime,
-                    id=entry_id,
-                    created_at=created,
-                    updated_at=updated,
-                    keywords=keywords,
-                    quality_score=qs,
-                    access_count=ac,
-                    last_accessed=last_acc,
-                    importance=importance,
-                    related_memories=related,
-                    category=category,
-                    compression_level=compression_level,
-                )
-            )
+            entry = self._read_entry(path)
+            if entry is not None:
+                entries.append(entry)
         return entries
+
+    @staticmethod
+    def _read_entry(path: Path) -> Optional[MemoryEntry]:
+        """Read one canonical memory file with the same parsing as a full scan."""
+        if path.name == "MEMORY.md":
+            return None
+        try:
+            text = path.read_text(encoding="utf-8")
+            mtime = path.stat().st_mtime
+        except OSError:
+            return None
+        meta, body = parse_frontmatter(text)
+        raw_kw = meta.get("keywords", [])
+        keywords = tuple(
+            str(k)[:30] for k in (raw_kw if isinstance(raw_kw, list) else [])
+        )[:5]
+        raw_related = meta.get("related_memories", [])
+        related = tuple(
+            str(r)
+            for r in (raw_related if isinstance(raw_related, list) else [])
+            if isinstance(r, str)
+            and len(r) == 6
+            and all(c in "0123456789abcdef" for c in r.lower())
+        )
+
+        category = _coerce_str(meta.get("category"), default="")
+        compression_level = _coerce_str(meta.get("compression_level"), default="raw")
+
+        qs = meta.get("quality_score", 0.5)
+        try:
+            qs = max(0.0, min(1.0, float(qs)))
+        except (TypeError, ValueError):
+            qs = 0.5
+
+        ac = meta.get("access_count", 0)
+        try:
+            ac = max(0, int(ac))
+        except (TypeError, ValueError):
+            ac = 0
+        # Generate id if missing
+        entry_id = str(meta.get("id", ""))
+        if not entry_id or len(entry_id) != 6:
+            entry_id = hashlib.sha256(
+                f"{meta.get('name', path.stem)}{mtime}".encode()
+            ).hexdigest()[:6]
+
+        # Timestamps and importance
+        created = _parse_timestamp(meta.get("created_at"), mtime)
+        updated = _parse_timestamp(meta.get("updated_at"), mtime)
+        last_acc = _parse_timestamp(meta.get("last_accessed"), mtime)
+        now = _time.time()
+        days_since = max(0.0, (now - last_acc) / 86400.0)
+        importance = compute_importance(qs, ac, days_since)
+
+        return MemoryEntry(
+            path=path,
+            title=_coerce_str(meta.get("name"), default=path.stem),
+            description=_coerce_str(meta.get("description")),
+            memory_type=_coerce_str(meta.get("type"), default="project"),
+            body=body[:MAX_ENTRY_CHARS],
+            modified_at=mtime,
+            id=entry_id,
+            created_at=created,
+            updated_at=updated,
+            keywords=keywords,
+            quality_score=qs,
+            access_count=ac,
+            last_accessed=last_acc,
+            importance=importance,
+            related_memories=related,
+            category=category,
+            compression_level=compression_level,
+        )
+
+    def _read_indexed_entry(
+        self, relative_path: str, hierarchy_enabled: bool
+    ) -> Optional[MemoryEntry]:
+        """Only trust indexed paths that a normal memory scan could discover."""
+        if not relative_path:
+            return None
+        relative = Path(relative_path)
+        parts = relative.parts
+        if (
+            relative.is_absolute()
+            or ".." in parts
+            or not relative_path.endswith(".md")
+            or len(parts) not in (1, 2)
+            or relative.name == "MEMORY.md"
+        ):
+            return None
+        if len(parts) == 2:
+            from src.memory.hierarchy import CATEGORIES
+            if not hierarchy_enabled or parts[0] not in CATEGORIES:
+                return None
+        path = self._dir / relative
+        if not path.resolve().is_relative_to(self._dir.resolve()):
+            return None
+        return self._read_entry(path)
 
     def list_entries(self) -> List[MemoryEntry]:
         """Return all persisted memory entries, filename-sorted."""
@@ -386,7 +416,8 @@ class PersistentMemory:
                     all_entries = self._scan_entries()
                     if all_entries:
                         entries_data = [
-                            (e.id, e.title, e.description, " ".join(e.keywords), e.body)
+                            (e.id, e.title, e.description, " ".join(e.keywords),
+                             e.body, e.path.relative_to(self._dir).as_posix())
                             for e in all_entries
                         ]
                         index.rebuild_all(entries_data)
@@ -394,13 +425,38 @@ class PersistentMemory:
                         matches = index.search(query, max_results=candidate_limit)
 
                 if matches:
-                    # Map FTS results back to full entries
-                    if all_entries is None:
-                        all_entries = self._scan_entries()
-                    entry_map = {e.id: e for e in all_entries}
-                    fts_pairs = [
-                        (m, entry_map[m.entry_id]) for m in matches if m.entry_id in entry_map
-                    ]
+                    entry_map = {e.id: e for e in all_entries} if all_entries is not None else {}
+                    scanned = all_entries is not None
+
+                    def current_pairs(candidates):
+                        nonlocal entry_map, scanned
+                        for match in candidates:
+                            if match.entry_id in entry_map or scanned:
+                                continue
+                            entry = self._read_indexed_entry(
+                                match.relative_path, cfg.hierarchy_enabled
+                            )
+                            if entry is None or entry.id != match.entry_id:
+                                # An old or stale index needs one canonical scan.
+                                # Persist valid paths so the next search reads
+                                # only its matching files.
+                                all_current = self._scan_entries()
+                                entry_map = {e.id: e for e in all_current}
+                                scanned = True
+                                backfill = getattr(index, "backfill_paths", None)
+                                if backfill is not None:
+                                    backfill([
+                                        (e.id, e.path.relative_to(self._dir).as_posix())
+                                        for e in all_current
+                                    ])
+                                break
+                            entry_map[match.entry_id] = entry
+                        return [
+                            (match, entry_map[match.entry_id])
+                            for match in candidates if match.entry_id in entry_map
+                        ]
+
+                    fts_pairs = current_pairs(matches)
                     # Files are canonical. Keep the FTS ordering but expand the
                     # candidate window until enough current entries survive,
                     # or the index is exhausted; a fixed buffer can still be
@@ -412,11 +468,7 @@ class PersistentMemory:
                     ):
                         candidate_limit *= 2
                         matches = index.search(query, max_results=candidate_limit)
-                        fts_pairs = [
-                            (m, entry_map[m.entry_id])
-                            for m in matches
-                            if m.entry_id in entry_map
-                        ]
+                        fts_pairs = current_pairs(matches)
                     if fts_pairs:
                         if _is_decay_enabled():
                             # FTS5's rank is more negative for stronger matches;
@@ -649,6 +701,7 @@ class PersistentMemory:
                             description=safe_desc,
                             keywords="",
                             body=clean_content,
+                            relative_path=path.relative_to(self._dir).as_posix(),
                         )
                     except Exception:
                         logger.debug("FTS5 index_entry failed", exc_info=True)

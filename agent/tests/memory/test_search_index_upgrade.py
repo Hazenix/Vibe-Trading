@@ -7,6 +7,25 @@ import pytest
 from src.memory.search_index import MemorySearchIndex
 
 
+def test_open_adds_relative_path_to_legacy_table(tmp_path):
+    path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE memories (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', "
+        "description TEXT NOT NULL DEFAULT '', keywords TEXT NOT NULL DEFAULT '', "
+        "body TEXT NOT NULL DEFAULT '')"
+    )
+    conn.commit()
+    conn.close()
+
+    index = MemorySearchIndex(db_path=path)
+    try:
+        columns = {row[1] for row in index._get_conn().execute("PRAGMA table_info(memories)")}
+        assert "relative_path" in columns
+    finally:
+        index.close()
+
+
 def _legacy_index(path):
     index = MemorySearchIndex(db_path=path)
     conn = index._get_conn()

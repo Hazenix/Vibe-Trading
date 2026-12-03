@@ -452,6 +452,7 @@ class MemoryLifecycle:
                     description=entry.description,
                     keywords=" ".join(entry.keywords),
                     body=compressed_body,
+                    relative_path=entry.path.relative_to(self.memory_dir).as_posix(),
                 )
             except Exception:
                 logger.debug("FTS5 index_entry failed for %s", entry.title, exc_info=True)

@@ -193,6 +193,119 @@ class TestFtsAddThenSearchFinds:
         assert len(results) >= 1
         assert any("quant" in e.title.lower() for e in results)
 
+    def test_fts_hit_reads_only_its_matching_file(self, tmp_path, monkeypatch, fts_db):
+        monkeypatch.setenv("VT_MEMORY_FTS_INDEX", "true")
+        reset_env_config()
+
+        mem = PersistentMemory(tmp_path / "memories")
+        for number in range(30):
+            mem.add(f"unrelated {number}", "ordinary research note", "project")
+        mem.add("wanted", "uniqueplaceholder", "project")
+        read_files = []
+        original_read_text = Path.read_text
+
+        def count_memory_reads(path, *args, **kwargs):
+            if path.suffix == ".md":
+                read_files.append(path)
+            return original_read_text(path, *args, **kwargs)
+
+        def refuse_full_scan():
+            pytest.fail("an indexed hit must not scan every memory file")
+
+        monkeypatch.setattr(Path, "read_text", count_memory_reads)
+        monkeypatch.setattr(mem, "_scan_entries", refuse_full_scan)
+        assert [entry.title for entry in mem.find_relevant("uniqueplaceholder")] == ["wanted"]
+        assert [path.name for path in read_files] == ["project_wanted.md"]
+
+    def test_fts_hit_reads_hierarchical_path(self, tmp_path, monkeypatch, fts_db):
+        from src.memory.search_index import get_shared_index
+
+        monkeypatch.setenv("VT_MEMORY_FTS_INDEX", "true")
+        monkeypatch.setenv("VT_MEMORY_HIERARCHY", "true")
+        reset_env_config()
+        mem = PersistentMemory(tmp_path / "memories")
+        path = mem.add("wanted", "uniqueplaceholder", "project")
+        assert path is not None
+        assert get_shared_index().search("uniqueplaceholder")[0].relative_path == (
+            f"project/{path.name}"
+        )
+
+        def refuse_full_scan():
+            pytest.fail("a hierarchical indexed hit must not scan every memory file")
+
+        monkeypatch.setattr(mem, "_scan_entries", refuse_full_scan)
+        assert [entry.path for entry in mem.find_relevant("uniqueplaceholder")] == [path]
+
+    def test_legacy_index_backfills_paths_after_one_scan(self, tmp_path, monkeypatch, fts_db):
+        from src.memory.search_index import get_shared_index
+
+        monkeypatch.setenv("VT_MEMORY_FTS_INDEX", "false")
+        reset_env_config()
+        mem = PersistentMemory(tmp_path / "memories")
+        path = mem.add("legacy", "uniqueplaceholder", "project")
+        entry = mem.list_entries()[0]
+        index = get_shared_index()
+        index.index_entry(entry.id, entry.title, entry.description, "", entry.body)
+
+        monkeypatch.setenv("VT_MEMORY_FTS_INDEX", "true")
+        reset_env_config()
+        assert [result.title for result in mem.find_relevant("uniqueplaceholder")] == ["legacy"]
+        assert index.search("uniqueplaceholder")[0].relative_path == path.name
+
+        def refuse_full_scan():
+            pytest.fail("the migrated index must not scan every memory file")
+
+        monkeypatch.setattr(mem, "_scan_entries", refuse_full_scan)
+        assert [result.title for result in mem.find_relevant("uniqueplaceholder")] == ["legacy"]
+
+    def test_stale_indexed_path_recovers_from_canonical_files(self, tmp_path, monkeypatch, fts_db):
+        from src.memory.search_index import get_shared_index
+
+        monkeypatch.setenv("VT_MEMORY_FTS_INDEX", "true")
+        reset_env_config()
+        mem = PersistentMemory(tmp_path / "memories")
+        wanted_path = mem.add("wanted", "uniqueplaceholder", "project")
+        other_path = mem.add("other", "ordinary research note", "project")
+        assert wanted_path is not None and other_path is not None
+        wanted = next(entry for entry in mem.list_entries() if entry.title == "wanted")
+        index = get_shared_index()
+        index.index_entry(
+            wanted.id, wanted.title, wanted.description, "", wanted.body,
+            relative_path=other_path.name,
+        )
+
+        assert [entry.path for entry in mem.find_relevant("uniqueplaceholder")] == [wanted_path]
+        assert index.search("uniqueplaceholder")[0].relative_path == wanted_path.name
+
+        def refuse_full_scan():
+            pytest.fail("a repaired indexed path must not scan every memory file")
+
+        monkeypatch.setattr(mem, "_scan_entries", refuse_full_scan)
+        assert [entry.path for entry in mem.find_relevant("uniqueplaceholder")] == [wanted_path]
+
+    def test_indexed_path_cannot_read_outside_memory_dir(self, tmp_path, monkeypatch, fts_db):
+        from src.memory.search_index import get_shared_index
+
+        monkeypatch.setenv("VT_MEMORY_FTS_INDEX", "true")
+        reset_env_config()
+        mem = PersistentMemory(tmp_path / "memories")
+        wanted_path = mem.add("wanted", "uniqueplaceholder", "project")
+        assert wanted_path is not None
+        wanted = mem.list_entries()[0]
+        outside_path = tmp_path / "outside.md"
+        outside_path.write_text(
+            wanted_path.read_text(encoding="utf-8").replace("name: wanted", "name: outside"),
+            encoding="utf-8",
+        )
+        index = get_shared_index()
+        index.index_entry(
+            wanted.id, wanted.title, wanted.description, "", wanted.body,
+            relative_path="../outside.md",
+        )
+
+        assert [entry.path for entry in mem.find_relevant("uniqueplaceholder")] == [wanted_path]
+        assert index.search("uniqueplaceholder")[0].relative_path == wanted_path.name
+
     def test_fts_stale_rows_do_not_displace_current_memories(self, tmp_path, monkeypatch, fts_db):
         """Discarding a stale FTS row must not shrink the requested result set."""
         monkeypatch.setenv("VT_MEMORY_FTS_INDEX", "false")

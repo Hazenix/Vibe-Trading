@@ -197,12 +197,14 @@ class MemoryMatch:
         title: Memory title.
         snippet: FTS5 snippet with match highlights (>>> <<<).
         rank: FTS5 relevance rank (lower is better).
+        relative_path: Path of the canonical memory file, relative to the memory directory.
     """
 
     entry_id: str
     title: str
     snippet: str
     rank: float
+    relative_path: str = ""
 
 
 # Upsert by id. INSERT OR REPLACE would delete the old row without firing the
@@ -210,9 +212,12 @@ class MemoryMatch:
 # recursive_triggers on), leaving its terms in the external-content FTS index.
 # ON CONFLICT ... DO UPDATE fires memories_au, which swaps the FTS row.
 _UPSERT_SQL = (
-    "INSERT INTO memories (id, title, description, keywords, body) VALUES (?, ?, ?, ?, ?) "
+    "INSERT INTO memories (id, title, description, keywords, body, relative_path) "
+    "VALUES (?, ?, ?, ?, ?, ?) "
     "ON CONFLICT(id) DO UPDATE SET title = excluded.title, description = excluded.description, "
-    "keywords = excluded.keywords, body = excluded.body"
+    "keywords = excluded.keywords, body = excluded.body, "
+    "relative_path = CASE WHEN excluded.relative_path != '' THEN excluded.relative_path "
+    "ELSE memories.relative_path END"
 )
 
 
@@ -259,9 +264,15 @@ class MemorySearchIndex:
                 title TEXT NOT NULL DEFAULT '',
                 description TEXT NOT NULL DEFAULT '',
                 keywords TEXT NOT NULL DEFAULT '',
-                body TEXT NOT NULL DEFAULT ''
+                body TEXT NOT NULL DEFAULT '',
+                relative_path TEXT NOT NULL DEFAULT ''
             );
         """)
+        if "relative_path" not in {
+            row[1] for row in conn.execute("PRAGMA table_info(memories)")
+        }:
+            conn.execute("ALTER TABLE memories ADD COLUMN relative_path TEXT NOT NULL DEFAULT ''")
+            conn.commit()
 
         # FTS5 virtual table — separate try/except for graceful degradation
         try:
@@ -331,6 +342,7 @@ class MemorySearchIndex:
         description: str,
         keywords: str,
         body: str,
+        relative_path: str = "",
     ) -> None:
         """Upsert a memory entry into the index.
 
@@ -340,6 +352,7 @@ class MemorySearchIndex:
             description: One-line description.
             keywords: Space-joined keywords.
             body: Full body text (truncated to 50k chars).
+            relative_path: Canonical file path relative to the memory directory.
         """
         with self._op_lock:
             conn = self._get_conn()
@@ -352,6 +365,7 @@ class MemorySearchIndex:
                         self._prepare_cjk(description),
                         self._prepare_cjk(keywords),
                         self._prepare_cjk(body[:_MAX_BODY_LEN]),
+                        relative_path,
                     ),
                 )
                 conn.commit()
@@ -367,6 +381,16 @@ class MemorySearchIndex:
                 conn.commit()
             except sqlite3.OperationalError as exc:
                 logger.debug("remove_entry failed for %s: %s", entry_id, exc)
+
+    def backfill_paths(self, paths: list[tuple[str, str]]) -> None:
+        """Record canonical paths found by a fallback scan of legacy index rows."""
+        with self._op_lock:
+            conn = self._get_conn()
+            with conn:
+                conn.executemany(
+                    "UPDATE memories SET relative_path = ? WHERE id = ? AND relative_path != ?",
+                    [(path, entry_id, path) for entry_id, path in paths],
+                )
 
     def search(self, query: str, max_results: int = 5) -> List[MemoryMatch]:
         """Full-text search with FTS5 MATCH.
@@ -395,7 +419,8 @@ class MemorySearchIndex:
                         m.id,
                         m.title,
                         snippet(memories_fts, 3, '>>>', '<<<', '...', 64) AS snippet,
-                        rank
+                        rank,
+                        m.relative_path
                     FROM memories_fts
                     JOIN memories m ON m.rowid = memories_fts.rowid
                     WHERE memories_fts MATCH ?
@@ -416,18 +441,19 @@ class MemorySearchIndex:
                         title=self._clean_cjk(row[1] or ""),
                         snippet=self._clean_cjk(row[2] or ""),
                         rank=row[3],
+                        relative_path=row[4],
                     )
                 )
             return results
 
     def rebuild_all(self, entries_data: List[tuple]) -> int:
-        """Full reindex from a list of (id, title, description, keywords, body) tuples.
+        """Full reindex from (id, title, description, keywords, body[, relative_path]) tuples.
 
         Clears existing data and re-inserts all entries. Use for bulk
         synchronization from the canonical PersistentMemory store.
 
         Args:
-            entries_data: List of tuples (id, title, description, keywords, body).
+            entries_data: List of tuples with an optional relative path in position six.
 
         Returns:
             Number of entries indexed.
@@ -464,6 +490,7 @@ class MemorySearchIndex:
                             self._prepare_cjk(description or ""),
                             self._prepare_cjk(keywords or ""),
                             self._prepare_cjk((body or "")[:_MAX_BODY_LEN]),
+                            entry[5] if len(entry) > 5 else "",
                         ),
                     )
                     count += 1
