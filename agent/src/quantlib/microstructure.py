@@ -122,6 +122,9 @@ def kyles_lambda(
         raise ValueError(
             "price_changes and signed_order_flow must contain only finite values"
         )
+    # The mean of repeated floats (e.g. three 0.1s) can round away from the input.
+    if flow.size and np.all(flow == flow.flat[0]):
+        return 0.0
     flow_centered = flow - flow.mean()
     denom = float(np.sum(flow_centered**2))
     if denom == 0.0:

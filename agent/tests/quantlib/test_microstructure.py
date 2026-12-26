@@ -87,6 +87,14 @@ class TestTheGateStillAcceptsFiniteEdgeCases:
         # either; it follows the all-zero convention instead of mean(dp) / flow.
         assert kyles_lambda([0.5, -1.0, 1.5], [2.0, 2.0, 2.0]) == 0.0
 
+    @pytest.mark.parametrize("volume", [0.1, -0.1])
+    def test_constant_fractional_flow_has_zero_lambda(self, volume: float) -> None:
+        assert kyles_lambda([0.1, 0.2, 0.4], [volume] * 3) == 0.0
+
+    def test_small_order_flow_differences_still_identify_a_slope(self) -> None:
+        flow = [0.1, 0.1 + 1e-12, 0.1 + 2e-12]
+        assert kyles_lambda(flow, flow) == pytest.approx(1.0)
+
     def test_zero_volume_bars_are_accepted_and_change_nothing(self) -> None:
         buy = np.array([100.0, 200.0, 300.0, 100.0])
         sell = np.array([100.0, 100.0, 100.0, 100.0])
